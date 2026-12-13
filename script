@@ -1,0 +1,664 @@
+if game.PlaceId == 18126170981 then return end
+
+local REPO         = 'https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/'
+local Library      = loadstring(game:HttpGet(REPO .. 'Library.lua'))()
+local ThemeManager = loadstring(game:HttpGet(REPO .. 'addons/ThemeManager.lua'))()
+local SaveManager  = loadstring(game:HttpGet(REPO .. 'addons/SaveManager.lua'))()
+
+-- Services
+local players            = game:GetService("Players")
+local replicated_storage = game:GetService("ReplicatedStorage")
+local run_service        = game:GetService("RunService")
+local user_input_service = game:GetService("UserInputService")
+local local_player       = players.LocalPlayer
+
+-- Paths
+local common     = replicated_storage:WaitForChild("Common")
+local network    = common:WaitForChild("Network")
+local namespaces = network:WaitForChild("Namespaces")
+local client     = replicated_storage:WaitForChild("Client")
+
+-- Namespaces
+local Inventory   = require(namespaces:WaitForChild("Inventory"))
+local Gear        = require(namespaces:WaitForChild("Gear"))
+local Exam        = require(namespaces:WaitForChild("Exam"))
+local Servers     = require(namespaces:WaitForChild("Servers"))
+local Titan       = require(namespaces:WaitForChild("Titan"))
+local Player      = require(namespaces:WaitForChild("Player"))
+local Interaction = require(namespaces:WaitForChild("Interaction"))
+
+-- Utilities
+local alive_module    = require(common:WaitForChild("Alive"))
+local gear_utils      = require(common:WaitForChild("Utilities"):WaitForChild("Gear"))
+local detectionbox    = require(client:WaitForChild("Entities"):WaitForChild("Titans"):WaitForChild("Utilities"):WaitForChild("DetectionBoxTitanClient"))
+local hitboxtitan     = require(client:WaitForChild("Entities"):WaitForChild("Titans"):WaitForChild("Utilities"):WaitForChild("HitboxTitanClient"))
+local signals         = require(common:WaitForChild("Signals"))
+
+local client_inventory_handler = require(
+    client:WaitForChild("User"):WaitForChild("Equipment"):WaitForChild("Tools"):WaitForChild("ClientInventoryHandler")
+)
+local client_attributes_handler = require(
+    client:WaitForChild("Progression"):WaitForChild("ClientAttributesHandler")
+)
+local enchantment_handler = require(
+    client:WaitForChild("Progression"):WaitForChild("Enchantments"):WaitForChild("ClientEnchantmentsHandler")
+)
+local interaction_bag = require(
+    client:WaitForChild("Interfaces"):WaitForChild("Routes"):WaitForChild("Interactions"):WaitForChild("Types"):WaitForChild("Other"):WaitForChild("Punching Bag")
+)
+
+-- Flags
+NAPE_HITTER           = false
+LEAVE_ON_JOIN         = false
+ATTRIBUTES_ENABLED    = false
+ENCHANTMENTS_ENABLED  = false
+TITAN_DELAY_ENABLED   = false
+TITAN_EVASION_ENABLED = false
+MUSKET_NAPE           = false
+SKIP_BOXING           = false
+GEAR_LEVELS_ENABLED   = false
+INFINITE_GAS          = false
+LOCKON_ENABLED        = false
+
+PLAYER_JOIN_CONNECTION = nil
+
+-- Gear component level overrides (1-45)
+local gear_component_levels = {
+    Ejector   = 45,
+    Canisters = 45,
+    Spooling  = 45,
+    Grapples  = 45,
+    Turbine   = 45,
+}
+
+-- Lock-on state
+local camera        = workspace.CurrentCamera
+local is_locked     = false
+local target_index  = 0
+local target_list   = {}
+local camera_offset = Vector3.new(0, 8, 0)
+
+local function get_char()
+    return local_player.Character
+end
+
+local function update_targets()
+    target_list = {}
+    local temp_list = alive_module.getAllAliveCharacters()
+    --print("[LOCKON] update_targets: getAllAliveCharacters returned " .. #temp_list .. " character(s)")
+    for _, char in pairs(temp_list) do
+        local player = alive_module.getPlayerFromCharacter(char)
+        if not player then
+            --print("[LOCKON] update_targets: skipping char, no player found")
+            continue
+        end
+        if player == local_player then
+            --print("[LOCKON] update_targets: skipping local player")
+            continue
+        end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if not hrp then
+            --print("[LOCKON] update_targets: skipping " .. player.Name .. " - no HRP")
+            continue
+        end
+        if not hum or hum.Health <= 0 then
+            --print("[LOCKON] update_targets: skipping " .. player.Name .. " - dead or no humanoid")
+            continue
+        end
+        table.insert(target_list, char)
+        --print("[LOCKON] update_targets: added " .. player.Name .. " to target_list")
+    end
+    --print("[LOCKON] update_targets: final list size = " .. #target_list)
+end
+
+local function get_best_target()
+    local char = get_char()
+    if not char or not char:FindFirstChild("HumanoidRootPart") then
+        --print("[LOCKON] get_best_target: local char/HRP missing")
+        return nil
+    end
+    if #target_list == 0 then
+        --print("[LOCKON] get_best_target: target_list is empty")
+        return nil
+    end
+    local best, best_score = nil, math.huge
+    local mouse_pos = user_input_service:GetMouseLocation()
+    for _, target_char in pairs(target_list) do
+        local hrp = target_char:FindFirstChild("HumanoidRootPart")
+        if not hrp then continue end
+        local dist = (char.HumanoidRootPart.Position - hrp.Position).Magnitude
+        local screen_pos, on_screen = camera:WorldToScreenPoint(hrp.Position)
+        if on_screen then
+            local cursor_dist = (Vector2.new(screen_pos.X, screen_pos.Y) - mouse_pos).Magnitude
+            local score = dist + cursor_dist
+            if score < best_score then
+                best_score = score
+                best = target_char
+            end
+        end
+    end
+    if best then
+        --print("[LOCKON] get_best_target: best = " .. tostring(best.Name) .. " score=" .. tostring(best_score))
+    else
+        --print("[LOCKON] get_best_target: no on-screen target found")
+    end
+    return best
+end
+
+local lockon_connection   = nil
+local lockon_refresh_conn = nil
+
+local function stop_lockon()
+    --print("[LOCKON] stop_lockon called")
+    if lockon_connection then
+        lockon_connection:Disconnect()
+        lockon_connection = nil
+    end
+    if lockon_refresh_conn then
+        lockon_refresh_conn:Disconnect()
+        lockon_refresh_conn = nil
+    end
+    is_locked    = false
+    target_index = 0
+    target_list  = {}
+end
+
+local function start_lockon()
+    --print("[LOCKON] start_lockon called")
+    if lockon_connection then lockon_connection:Disconnect() end
+    if lockon_refresh_conn then lockon_refresh_conn:Disconnect() end
+
+    -- Refresh target list every second while locked
+    local refresh_acc = 0
+    lockon_refresh_conn = run_service.Heartbeat:Connect(function(dt)
+        if not is_locked then return end
+        refresh_acc += dt
+        if refresh_acc >= 1 then
+            refresh_acc = 0
+            update_targets()
+        end
+    end)
+
+    lockon_connection = run_service.RenderStepped:Connect(function()
+        if not is_locked then return end
+        local char = get_char()
+        if not char or not char:FindFirstChild("HumanoidRootPart") then return end
+
+        if target_index == 0 then
+            local best = get_best_target()
+            if best then
+                for i, t in ipairs(target_list) do
+                    if t == best then
+                        target_index = i
+                        --print("[LOCKON] RenderStepped: target_index set to " .. i .. " (" .. best.Name .. ")")
+                        break
+                    end
+                end
+            end
+        end
+
+        local target = target_list[target_index]
+        if target and target:FindFirstChild("HumanoidRootPart") then
+            local target_hrp = target.HumanoidRootPart
+            local cam_pos    = char.HumanoidRootPart.Position + camera_offset
+            camera.CFrame    = camera.CFrame:Lerp(CFrame.new(cam_pos, target_hrp.Position), 0.1)
+        else
+            --print("[LOCKON] RenderStepped: target lost, resetting index and refreshing")
+            target_index = 0
+            update_targets()
+        end
+    end)
+end
+
+local function toggle_lockon()
+    if not LOCKON_ENABLED then
+        --print("[LOCKON] toggle_lockon: LOCKON_ENABLED is false, ignoring")
+        return
+    end
+    is_locked = not is_locked
+    --print("[LOCKON] toggle_lockon: is_locked = " .. tostring(is_locked))
+    if is_locked then
+        update_targets()
+        target_index = 0
+        start_lockon()
+    else
+        stop_lockon()
+        camera.CameraType    = Enum.CameraType.Custom
+        camera.CameraSubject = local_player.Character and local_player.Character:FindFirstChild("Humanoid")
+    end
+end
+
+local function cycle_target()
+    if not is_locked then
+        --print("[LOCKON] cycle_target: not locked, ignoring")
+        return
+    end
+    if #target_list == 0 then
+        --print("[LOCKON] cycle_target: target_list empty, refreshing")
+        update_targets()
+        return
+    end
+    local old = target_index
+    target_index = target_index % #target_list + 1
+    --print("[LOCKON] cycle_target: " .. old .. " -> " .. target_index .. " (list size=" .. #target_list .. ")")
+end
+
+local_player.CharacterAdded:Connect(function()
+    --print("[LOCKON] CharacterAdded: stopping lockon if active (was_locked=" .. tostring(is_locked) .. ")")
+    if is_locked then
+        stop_lockon()
+    end
+end)
+
+-- Dummy hitbox for evasion
+local function dummy_hitbox()
+    return {
+        touched = { Connect = function() return { Disconnect = function() end } end },
+        destroy = function() end
+    }
+end
+
+-- Hooks
+local OLD_DAMAGE, OLD_GET_ATTRIBUTE, OLD_HAS_ENCHANTMENT
+local OLD_TITAN_ACTION, OLD_LIMB_ACTION, OLD_MOUTH_ACTION
+local OLD_DETECTION_ACTION, OLD_BOXING_INTERACTED
+local OLD_SKILL_CHECK, OLD_INVENTORY_USE, OLD_GEAR_LEVEL
+
+OLD_GEAR_LEVEL = hookfunction(gear_utils.getComponentLevel, function(...)
+    local args = {...}
+    if GEAR_LEVELS_ENABLED and args[2] and gear_component_levels[args[2]] then
+        return gear_component_levels[args[2]]
+    end
+    return OLD_GEAR_LEVEL(table.unpack(args))
+end)
+
+OLD_INVENTORY_USE = hookfunction(Inventory.Use.unreliablePost, function(...)
+    local args = {...}
+    if MUSKET_NAPE and #args == 3 then
+        local payload = args[3]
+        if typeof(payload) == "table" and payload.code == 2 and payload.hit and typeof(payload.origin) == "Vector3" then
+            local parent = payload.hit.Parent
+            if parent then
+                local head = parent:FindFirstChild("Head")
+                if head then
+                    payload.hit = head
+                    args[3] = payload
+                    return OLD_INVENTORY_USE(table.unpack(args))
+                end
+            end
+        end
+    end
+    return OLD_INVENTORY_USE(...)
+end)
+
+OLD_SKILL_CHECK = hookfunction(Player.Skillcheck.listen, function(callback)
+    return OLD_SKILL_CHECK(function()
+        Player.Skillcheck.post(1)
+    end)
+end)
+
+OLD_BOXING_INTERACTED = hookfunction(interaction_bag.interacted, function(...)
+    if SKIP_BOXING then
+        Interaction.Event.unreliablePost(...)
+        signals.Monologue:Fire({
+            "With a bit more practice, and proper technique, I'll be unstoppable.",
+            "Each strike I feel like I'm getting stronger.",
+            "I'm getting the hang of this."
+        })
+        return
+    end
+    return OLD_BOXING_INTERACTED(...)
+end)
+
+OLD_DAMAGE = hookfunction(Gear.Damage.unreliablePost, function(...)
+    local args = {...}
+    local damage_table = args[1]
+    if damage_table and damage_table.titan then
+        local name = damage_table.name
+        if name == "RightUpperArm" or name == "LeftUpperArm"
+            or (name == "UpperTorso" and damage_table.distanceFromNape <= 40) then
+            damage_table.name             = "Nape"
+            damage_table.distanceFromNape = math.random()
+        end
+        if NAPE_HITTER then
+            damage_table.name             = "Nape"
+            damage_table.distanceFromNape = 0.1
+        end
+    end
+    return OLD_DAMAGE(table.unpack(args))
+end)
+
+OLD_GET_ATTRIBUTE = hookfunction(client_attributes_handler.getAttribute, function(...)
+    local args = {...}
+    if ATTRIBUTES_ENABLED and args[1] then
+        if args[1] == "CanViewVelocity" then
+            return 1
+        elseif args[1] == "GearGrappleRangeMultiplier" then
+            return Options.GrappleRange.Value
+        elseif args[1] == "GearGrappleShakeMultiplier" then
+            return Options.GrappleShake.Value
+        elseif args[1] == "GearConsumptionDrainMultiplier" and INFINITE_GAS then
+            return 0
+		elseif args[1] == "HorseStaminaDrainMultiplier" then
+            return 0.001
+        end
+    end
+    return OLD_GET_ATTRIBUTE(table.unpack(args))
+end)
+
+OLD_HAS_ENCHANTMENT = hookfunction(enchantment_handler.hasEnchantment, function(...)
+    if ENCHANTMENTS_ENABLED then return true end
+    return OLD_HAS_ENCHANTMENT(table.unpack({...}))
+end)
+
+OLD_TITAN_ACTION = hookfunction(Titan.Action.unreliablePost, function(...)
+    if TITAN_EVASION_ENABLED then return end
+    if TITAN_DELAY_ENABLED then
+        task.wait(Options.TitanDelay.Value / 1000)
+    end
+    return OLD_TITAN_ACTION(table.unpack({...}))
+end)
+
+OLD_LIMB_ACTION = hookfunction(hitboxtitan.createLimbHitbox, function(...)
+    if TITAN_EVASION_ENABLED then return dummy_hitbox() end
+    return OLD_LIMB_ACTION(...)
+end)
+
+OLD_MOUTH_ACTION = hookfunction(hitboxtitan.createMouthHitbox, function(...)
+    if TITAN_EVASION_ENABLED then return dummy_hitbox() end
+    return OLD_MOUTH_ACTION(...)
+end)
+
+OLD_DETECTION_ACTION = hookfunction(detectionbox.isClientExpectedToBeWithin, function(...)
+    if TITAN_EVASION_ENABLED then return false end
+    return OLD_DETECTION_ACTION(...)
+end)
+
+-- Functions
+local function ace_exam()
+    Exam.Quiz.post(50)
+    Library:Notify("Exam aced, disconnecting in 3s...")
+    task.delay(3, function() local_player:Kick("Disconnected") end)
+end
+
+local function smelt_all_ores()
+    local store  = Inventory.Store.get(local_player)
+    local remote = replicated_storage:WaitForChild("RemoteEvent")
+    local count  = 0
+    for _, item in pairs(store) do
+        local name = client_inventory_handler.getItemNameFromHash(item.id)
+        if name and name:find("Ore") then
+            remote:FireServer("cwZtIBuz", { hash = item.id, success = 1, offset = item.offset })
+            count += 1
+            task.wait(0.5)
+        end
+    end
+    Library:Notify("Smelted " .. count .. " ore(s)")
+end
+
+local function join_server(place_id)
+    local id = tonumber(place_id)
+    if not id then Library:Notify("Invalid place ID") return end
+    Servers.Create.post(id)
+    Library:Notify("Joining server: " .. place_id)
+end
+
+local function set_leave_on_join(value)
+    LEAVE_ON_JOIN = value
+    if value then
+        PLAYER_JOIN_CONNECTION = players.PlayerAdded:Connect(function(p)
+            if p ~= local_player then local_player:Kick() end
+        end)
+    else
+        if PLAYER_JOIN_CONNECTION then
+            PLAYER_JOIN_CONNECTION:Disconnect()
+            PLAYER_JOIN_CONNECTION = nil
+        end
+    end
+end
+
+-- GUI
+local window = Library:CreateWindow({
+    Title        = 'Burger Menu',
+    Center       = true,
+    AutoShow     = true,
+    MenuFadeTime = 0.2
+})
+
+local tabs = {
+    inventory = window:AddTab('Inventory'),
+    military  = window:AddTab('Military'),
+    misc      = window:AddTab('Misc'),
+    settings  = window:AddTab('UI Settings'),
+}
+
+-- Inventory tab
+local inv_group  = tabs.inventory:AddLeftGroupbox('Items')
+local gear_group = tabs.inventory:AddRightGroupbox('Gear Levels')
+
+inv_group:AddButton({
+    Text    = 'Smelt All Ores',
+    Func    = smelt_all_ores,
+    Tooltip = 'Smelts every ore in your inventory'
+})
+
+gear_group:AddToggle('GearLevelsEnabled', {
+    Text     = 'Enable Gear Level Override',
+    Default  = false,
+    Tooltip  = 'Hooks getComponentLevel to return your custom values',
+    Callback = function(value) GEAR_LEVELS_ENABLED = value end
+})
+
+gear_group:AddDivider()
+
+local gear_sliders = {
+    { key = "Ejector",   label = "Ejector Level"  },
+    { key = "Canisters", label = "Canisters Level" },
+    { key = "Spooling",  label = "Spooling Level"  },
+    { key = "Grapples",  label = "Grapples Level"  },
+    { key = "Turbine",   label = "Turbine Level"   },
+}
+
+for _, entry in ipairs(gear_sliders) do
+    gear_group:AddSlider('GearLevel_' .. entry.key, {
+        Text     = entry.label,
+        Default  = 45,
+        Min      = 1,
+        Max      = 45,
+        Rounding = 0,
+        Callback = function(value) gear_component_levels[entry.key] = value end
+    })
+end
+
+-- Military tab
+local combat_group = tabs.military:AddLeftGroupbox('Combat')
+local lockon_group = tabs.military:AddRightGroupbox('Lock-On')
+
+combat_group:AddToggle('AutoBoxing', {
+    Text     = 'Auto Punching Bag',
+    Default  = true,
+    Tooltip  = 'Automatically succeeds the punching bag interaction',
+    Callback = function(value) SKIP_BOXING = value end
+})
+
+combat_group:AddDivider()
+
+combat_group:AddToggle('MusketNape', {
+    Text     = 'Musket Nape Hit',
+    Default  = false,
+    Tooltip  = 'Forces musket hits to register on the head',
+    Callback = function(value) MUSKET_NAPE = value end
+})
+
+combat_group:AddDivider()
+
+combat_group:AddToggle('NapeHitter', {
+    Text     = 'Eradicate (Nape Hitter)',
+    Default  = false,
+    Tooltip  = 'Makes all limb hits register as nape hits',
+    Callback = function(value) NAPE_HITTER = value end
+})
+
+combat_group:AddDivider()
+
+combat_group:AddToggle('TitanEvasion', {
+    Text     = 'Titan Evasion',
+    Default  = false,
+    Tooltip  = 'Suppresses titan hitboxes, detection, and action syncs',
+    Callback = function(value) TITAN_EVASION_ENABLED = value end
+})
+
+lockon_group:AddToggle('LockonEnabled', {
+    Text     = 'Enable Lock-On',
+    Default  = false,
+    Tooltip  = 'Enables the lock-on system',
+    Callback = function(value)
+        LOCKON_ENABLED = value
+        --print("[LOCKON] GUI: LOCKON_ENABLED = " .. tostring(value))
+        if not value and is_locked then
+            stop_lockon()
+            camera.CameraType    = Enum.CameraType.Custom
+            camera.CameraSubject = local_player.Character and local_player.Character:FindFirstChild("Humanoid")
+        end
+    end
+})
+
+lockon_group:AddDivider()
+
+-- KEY: Mode = 'Toggle' means OnClick fires each time the key is pressed.
+-- This is the correct LinoriaLib pattern — no InputBegan needed.
+lockon_group:AddLabel('Toggle Lock-On Key'):AddKeyPicker('LockonToggleKey', {
+    Default = 'Z',
+    Mode    = 'Toggle',
+    Text    = 'Toggle Lock-On',
+    NoUI    = false,
+    Callback = function(value)
+        --print("[LOCKON] LockonToggleKey Callback fired, value=" .. tostring(value))
+    end,
+})
+
+lockon_group:AddLabel('Cycle Target Key'):AddKeyPicker('LockonCycleKey', {
+    Default = 'X',
+    Mode    = 'Toggle',
+    Text    = 'Cycle Target',
+    NoUI    = false,
+    Callback = function(value)
+        --print("[LOCKON] LockonCycleKey Callback fired, value=" .. tostring(value))
+    end,
+})
+
+-- Wire up the actual logic AFTER the pickers exist in Options
+-- OnClick fires on every key press when Mode = 'Toggle'
+Options.LockonToggleKey:OnClick(function()
+    --print("[LOCKON] LockonToggleKey OnClick fired")
+    toggle_lockon()
+end)
+
+Options.LockonCycleKey:OnClick(function()
+    --print("[LOCKON] LockonCycleKey OnClick fired")
+    cycle_target()
+end)
+
+-- Misc tab
+local misc_group   = tabs.misc:AddLeftGroupbox('Misc')
+local server_group = tabs.misc:AddRightGroupbox('Servers')
+local attr_group   = tabs.misc:AddRightGroupbox('Gear Attributes')
+
+misc_group:AddButton({
+    Text        = 'Ace Written Exam',
+    Func        = ace_exam,
+    DoubleClick = true,
+    Tooltip     = 'Aces your exam and disconnects you after 3 seconds (double click)'
+})
+
+misc_group:AddToggle('LeaveOnJoin', {
+    Text     = 'Leave on Player Join',
+    Default  = false,
+    Tooltip  = 'Disconnects you when another player joins',
+    Callback = function(value) set_leave_on_join(value) end
+})
+
+server_group:AddInput('PlaceID', {
+    Default     = '',
+    Numeric     = true,
+    Finished    = true,
+    Text        = 'Join Server',
+    Placeholder = 'Enter place ID',
+})
+
+server_group:AddButton({
+    Text    = 'Join',
+    Func    = function() join_server(Options.PlaceID.Value) end,
+    Tooltip = 'Joins the server with the entered place ID'
+})
+
+attr_group:AddToggle('AttributesEnabled', {
+    Text     = 'Enable Gear Attributes',
+    Default  = false,
+    Tooltip  = 'Overrides grapple range, shake, and velocity view',
+    Callback = function(value) ATTRIBUTES_ENABLED = value end
+})
+
+attr_group:AddSlider('GrappleRange', {
+    Text     = 'Grapple Range Multiplier',
+    Default  = 3,
+    Min      = 1,
+    Max      = 10,
+    Rounding = 1,
+})
+
+attr_group:AddSlider('GrappleShake', {
+    Text     = 'Grapple Shake Multiplier',
+    Default  = 0.001,
+    Min      = 0,
+    Max      = 1,
+    Rounding = 3,
+})
+
+attr_group:AddToggle('InfiniteGas', {
+    Text     = 'Infinite Gas',
+    Default  = false,
+    Tooltip  = 'Sets gas consumption to zero',
+    Callback = function(value) INFINITE_GAS = value end
+})
+
+attr_group:AddDivider()
+
+attr_group:AddToggle('EnchantmentsEnabled', {
+    Text     = 'All Enchantments',
+    Default  = false,
+    Tooltip  = 'Makes hasEnchantment always return true',
+    Callback = function(value) ENCHANTMENTS_ENABLED = value end
+})
+
+attr_group:AddDivider()
+
+attr_group:AddToggle('TitanDelayEnabled', {
+    Text     = 'Titan Action Delay',
+    Default  = false,
+    Tooltip  = 'Adds delay to received titan actions',
+    Callback = function(value) TITAN_DELAY_ENABLED = value end
+})
+
+attr_group:AddSlider('TitanDelay', {
+    Text     = 'Titan Delay (ms)',
+    Default  = 600,
+    Min      = 100,
+    Max      = 2000,
+    Rounding = 0,
+})
+
+-- Settings tab
+local menu_group = tabs.settings:AddLeftGroupbox('Menu')
+menu_group:AddButton('Unload', function() Library:Unload() end)
+menu_group:AddLabel('Menu bind'):AddKeyPicker('MenuKeybind', { Default = 'M', NoUI = true, Text = 'Menu keybind' })
+Library.ToggleKeybind = Options.MenuKeybind
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+ThemeManager:SetFolder('ShadowWizardHub')
+SaveManager:SetFolder('ShadowWizardHub/Requiem')
+SaveManager:BuildConfigSection(tabs.settings)
+ThemeManager:ApplyToTab(tabs.settings)
+SaveManager:LoadAutoloadConfig()
